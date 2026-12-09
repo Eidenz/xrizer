@@ -1462,10 +1462,10 @@ impl<C: openxr_data::Compositor> Input<C> {
         let data = self.openxr.session_data.get();
         #[cfg(feature = "monado")]
         {
-            let mut devices = data.input_data.devices.write().unwrap();
-            devices.refresh_monado_generic_trackers(&self.openxr, &data);
-            for device in devices.iter_mut() {
-                device.update_tracker_connection(&self.openxr, &data);
+            let due = data.input_data.devices.read().unwrap().tracker_upkeep_due();
+            if due {
+                let mut devices = data.input_data.devices.write().unwrap();
+                devices.tracker_upkeep(&self.openxr, &data);
             }
         }
         let devices = data.input_data.devices.read().unwrap();

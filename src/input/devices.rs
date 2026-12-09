@@ -23,6 +23,25 @@ use log::trace;
 
 use super::{Input, InteractionProfile, profiles::MainAxisType};
 
+/// How often the runtime's device list is read again, for trackers that came
+/// or went.
+#[cfg(feature = "monado")]
+const TRACKER_LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// How often a tracker's pose is asked whether the tracker is still there.
+/// Each ask is a call to the runtime, at the start of the game's frame.
+#[cfg(feature = "monado")]
+const TRACKER_CONNECTION_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a tracker's pose may be missing before the tracker counts as gone:
+/// a pose can drop out for a moment without the tracker having been switched
+/// off, and the game would have to take it back as a new device.
+#[cfg(feature = "monado")]
+const TRACKER_LOST_GRACE: Duration = Duration::from_secs(1);
+
+#[cfg(feature = "monado")]
+fn due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|last| last.elapsed() >= every)
+}
+
 pub enum TrackedDeviceType {
     Hmd,
     Controller {
@@ -85,6 +104,9 @@ pub struct TrackedDevice {
     pub connected: bool,
     pub previous_connected: bool,
     pose_cache: Mutex<Option<vr::TrackedDevicePose_t>>,
+    /// A connected tracker's pose has been missing since then.
+    #[cfg(feature = "monado")]
+    pose_lost_since: Option<Instant>,
 }
 
 fn get_hmd_pose(
@@ -175,6 +197,8 @@ impl TrackedDevice {
             device_type,
             previous_connected: false,
             pose_cache: Mutex::new(None),
+            #[cfg(feature = "monado")]
+            pose_lost_since: None,
         }
     }
 
@@ -217,13 +241,24 @@ impl TrackedDevice {
         // Valid but untracked (held/inferred) poses remain connected. If the runtime
         // also invalidates the pose on power-off, mirror that in OpenVR's device
         // state and activation/deactivation events, keeping the slot for its return.
-        self.connected = get_generic_tracker_pose(
+        let live = get_generic_tracker_pose(
             xr_data,
             session_data,
             self,
             vr::ETrackingUniverseOrigin::Seated,
         )
         .is_some_and(|pose| pose.bDeviceIsConnected);
+        if live {
+            self.pose_lost_since = None;
+            self.connected = true;
+        } else if self.connected {
+            // Not at once: see TRACKER_LOST_GRACE.
+            let since = *self.pose_lost_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= TRACKER_LOST_GRACE {
+                self.pose_lost_since = None;
+                self.connected = false;
+            }
+        }
     }
 
     pub fn get_hand_skeleton(
@@ -383,6 +418,8 @@ pub struct TrackedDeviceList {
     devices: Vec<TrackedDevice>,
     #[cfg(feature = "monado")]
     last_tracker_refresh: Option<Instant>,
+    #[cfg(feature = "monado")]
+    last_connection_check: Option<Instant>,
 }
 
 /// A device list's slots and states without what belonged to the session they
@@ -430,6 +467,8 @@ impl Default for TrackedDeviceList {
             devices: vec![TrackedDevice::new(TrackedDeviceType::Hmd, None, None)],
             #[cfg(feature = "monado")]
             last_tracker_refresh: None,
+            #[cfg(feature = "monado")]
+            last_connection_check: None,
         }
     }
 }
@@ -499,6 +538,8 @@ impl TrackedDeviceList {
             devices,
             #[cfg(feature = "monado")]
             last_tracker_refresh: None,
+            #[cfg(feature = "monado")]
+            last_connection_check: None,
         }
     }
 
@@ -578,26 +619,17 @@ impl TrackedDeviceList {
 
         // Keep slots stable when the runtime stops listing a device. A returning
         // serial reuses its old slot, even if other devices have since arrived.
-        for device in &mut self.devices {
-            let TrackedDeviceType::GenericTracker { serial, space } = &mut device.device_type
-            else {
-                continue;
-            };
-            if !xdevs
-                .iter()
-                .any(|xdev| xdev.serial().as_bytes() == serial.as_bytes())
-            {
-                *space = None;
-                device.connected = false;
-            }
-        }
-
+        // A slot is claimed by one listed device only, so trackers that share a
+        // serial keep one each.
+        let mut claimed = vec![false; self.devices.len()];
         for xdev in xdevs {
-            let existing = self.devices.iter().position(|device| {
-                matches!(&device.device_type, TrackedDeviceType::GenericTracker { serial, .. }
-                    if xdev.serial().as_bytes() == serial.as_bytes())
+            let existing = self.devices.iter().enumerate().position(|(i, device)| {
+                claimed.get(i) == Some(&false)
+                    && matches!(&device.device_type, TrackedDeviceType::GenericTracker { serial, .. }
+                        if xdev.serial().as_bytes() == serial.as_bytes())
             });
             if let Some(index) = existing {
+                claimed[index] = true;
                 let device = &mut self.devices[index];
                 let TrackedDeviceType::GenericTracker { space, .. } = &mut device.device_type
                 else {
@@ -640,23 +672,53 @@ impl TrackedDeviceList {
             self.devices.push(tracker);
         }
 
+        // What is left is no longer listed: gone, its slot kept for its return.
+        for (device, _) in self
+            .devices
+            .iter_mut()
+            .zip(&claimed)
+            .filter(|(_, claimed)| !**claimed)
+        {
+            if let TrackedDeviceType::GenericTracker { space, .. } = &mut device.device_type {
+                *space = None;
+                device.connected = false;
+                device.pose_lost_since = None;
+            }
+        }
+
+        // What just arrived is asked for its pose right away, not a check later.
+        self.last_connection_check = None;
+
         Ok(())
     }
 
+    /// Whether [`tracker_upkeep`](Self::tracker_upkeep) has anything to do
+    /// now. Asked under the read lock, so the frames in between don't take the
+    /// write lock at all.
     #[cfg(feature = "monado")]
-    pub(super) fn refresh_monado_generic_trackers(
+    pub(super) fn tracker_upkeep_due(&self) -> bool {
+        due(self.last_tracker_refresh, TRACKER_LIST_INTERVAL)
+            || due(self.last_connection_check, TRACKER_CONNECTION_INTERVAL)
+    }
+
+    /// Find the trackers that came or went, and tell which are still there.
+    #[cfg(feature = "monado")]
+    pub(super) fn tracker_upkeep(
         &mut self,
         xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
         session_data: &SessionData,
     ) {
         // Tracker hotplug need not change either hand's interaction profile.
         // XDev lists are snapshots, so periodically request a fresh one.
-        if self
-            .last_tracker_refresh
-            .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
-        {
+        if due(self.last_tracker_refresh, TRACKER_LIST_INTERVAL) {
             self.create_monado_generic_trackers(xr_data, session_data)
                 .unwrap_or_else(|e| log::warn!("Couldn't refresh generic trackers: {e}"));
+        }
+        if due(self.last_connection_check, TRACKER_CONNECTION_INTERVAL) {
+            self.last_connection_check = Some(Instant::now());
+            for device in &mut self.devices {
+                device.update_tracker_connection(xr_data, session_data);
+            }
         }
     }
 
@@ -805,6 +867,7 @@ impl<C: openxr_data::Compositor> Input<C> {
 
 #[cfg(all(test, feature = "monado"))]
 mod tests {
+    use super::TRACKER_CONNECTION_INTERVAL;
     use crate::input::{profiles::knuckles::Knuckles, tests::Fixture};
     use crate::openxr_data::Hand;
     use openvr as vr;
@@ -817,13 +880,24 @@ mod tests {
         f
     }
 
+    /// A frame on which the trackers are asked for their poses again (the
+    /// deadline is advanced without sleeping in tests).
     fn frame(f: &Fixture) {
+        f.input
+            .openxr
+            .session_data
+            .get()
+            .input_data
+            .devices
+            .write()
+            .unwrap()
+            .last_connection_check = None;
         f.input.openxr.poll_events();
         f.input.frame_start_update();
     }
 
+    /// A frame on which the runtime's device list is read again as well.
     fn refresh(f: &Fixture) {
-        // Advance the refresh deadline without sleeping in tests.
         f.input
             .openxr
             .session_data
@@ -834,6 +908,16 @@ mod tests {
             .unwrap()
             .last_tracker_refresh = Some(Instant::now() - Duration::from_secs(2));
         frame(f);
+    }
+
+    /// Let the time a lost pose is waited for run out, without sleeping.
+    fn lose_patience(f: &Fixture) {
+        let data = f.input.openxr.session_data.get();
+        for device in data.input_data.devices.write().unwrap().iter_mut() {
+            if device.pose_lost_since.is_some() {
+                device.pose_lost_since = Some(Instant::now() - Duration::from_secs(2));
+            }
+        }
     }
 
     fn serial(f: &Fixture, index: u32) -> String {
@@ -979,6 +1063,11 @@ mod tests {
         // The runtime keeps the device listed after power-off but invalidates its pose.
         fakexr::set_tracker_location_flags(f.raw_session(), "FAKEXR-SERIAL", Flags::EMPTY);
         frame(&f);
+        // A pose can drop out for a moment: not gone yet, though its pose says so.
+        assert!(f.input.is_device_connected(1));
+        assert!(events(&f).is_empty());
+        lose_patience(&f);
+        frame(&f);
         assert!(!f.input.is_device_connected(1));
         let pose = f
             .input
@@ -1052,6 +1141,79 @@ mod tests {
         refresh(&f);
         assert!(!f.input.is_device_connected(1));
         assert!(events(&f).is_empty());
+    }
+
+    #[test]
+    fn a_pose_back_in_time_keeps_the_tracker_connected() {
+        use openxr::SpaceLocationFlags as Flags;
+        let f = fixture();
+        fakexr::add_trackers(f.raw_session());
+        refresh(&f);
+        events(&f);
+
+        fakexr::set_tracker_location_flags(f.raw_session(), "FAKEXR-SERIAL", Flags::EMPTY);
+        frame(&f);
+        fakexr::set_tracker_location_flags(
+            f.raw_session(),
+            "FAKEXR-SERIAL",
+            Flags::POSITION_VALID
+                | Flags::ORIENTATION_VALID
+                | Flags::POSITION_TRACKED
+                | Flags::ORIENTATION_TRACKED,
+        );
+        frame(&f);
+        // The wait started over: a later dropout gets its own.
+        lose_patience(&f);
+        fakexr::set_tracker_location_flags(f.raw_session(), "FAKEXR-SERIAL", Flags::EMPTY);
+        frame(&f);
+        assert!(f.input.is_device_connected(1));
+        assert!(events(&f).is_empty(), "a dropout is not a disconnect");
+    }
+
+    #[test]
+    fn trackers_sharing_a_serial_each_keep_a_slot() {
+        let f = fixture();
+        frame(&f);
+        events(&f);
+        fakexr::set_tracker_serials(f.raw_session(), &["same", "same"]);
+        refresh(&f);
+        assert_eq!(serial(&f, 1), "same");
+        assert_eq!(serial(&f, 2), "same");
+        assert_eq!(f.input.device_index_to_tracked_device_class(3), None);
+        assert_eq!(
+            events(&f),
+            vec![
+                (vr::EVREventType::TrackedDeviceActivated as u32, 1),
+                (vr::EVREventType::TrackedDeviceActivated as u32, 2)
+            ]
+        );
+        refresh(&f);
+        assert_eq!(f.input.device_index_to_tracked_device_class(3), None);
+        assert!(events(&f).is_empty());
+
+        // One of the two leaves: one slot goes, the other stays.
+        fakexr::set_tracker_serials(f.raw_session(), &["same"]);
+        refresh(&f);
+        assert!(f.input.is_device_connected(1));
+        assert!(!f.input.is_device_connected(2));
+    }
+
+    #[test]
+    fn trackers_are_not_asked_on_every_frame() {
+        let f = fixture();
+        fakexr::add_trackers(f.raw_session());
+        refresh(&f);
+        let data = f.input.openxr.session_data.get();
+        let due = || data.input_data.devices.read().unwrap().tracker_upkeep_due();
+        assert!(!due(), "just done");
+        data.input_data
+            .devices
+            .write()
+            .unwrap()
+            .last_connection_check = Some(Instant::now() - TRACKER_CONNECTION_INTERVAL);
+        assert!(due(), "the poses are due again");
+        f.input.frame_start_update();
+        assert!(!due());
     }
 
     #[test]
